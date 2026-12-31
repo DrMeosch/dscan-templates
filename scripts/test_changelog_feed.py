@@ -23,6 +23,7 @@ class FakeApi:
         self.issues, self.comments, self.calls = [], {}, []
         self.pin_error = None
         self.prs = {}
+        self.commit_prs = {}
         self.on_create = (
             None  # called after our issue is created, to inject a racing run
         )
@@ -56,6 +57,8 @@ class FakeApi:
             if self.pin_error:
                 return {"errors": [{"message": self.pin_error}]}
             return {"data": {"pinIssue": {"issue": {"number": 1}}}}
+        if method == "GET" and parts[-1] == "pulls" and parts[-3] == "commits":
+            return self.page(self.commit_prs.get(parts[-2], []), query)
         if method == "GET" and parts[-2] == "pulls":
             return self.prs[int(parts[-1])]
         if method == "GET" and url.path == "/repos/%s/issues" % REPO:
@@ -331,19 +334,17 @@ class IssueTest(unittest.TestCase):
 
 
 class MainTest(unittest.TestCase):
-    def test_main_reads_the_event_and_calls_the_api(self):
-        api = FakeApi()
+    def run_main(self, api, shas):
         with tempfile.TemporaryDirectory() as tmp:
             event = os.path.join(tmp, "event.json")
             with open(event, "w", encoding="utf-8") as f:
                 json.dump(
                     {
-                        "pull_request": {"number": 7},
+                        "commits": [{"id": sha} for sha in shas],
                         "repository": {"default_branch": "main"},
                     },
                     f,
                 )
-            api.prs[7] = merged_pr()
             env = {
                 "GITHUB_EVENT_PATH": event,
                 "GITHUB_TOKEN": "t0ken",
@@ -356,8 +357,35 @@ class MainTest(unittest.TestCase):
         ctor.assert_called_once_with(
             "t0ken", "https://api.github.com", "https://api.github.com/graphql"
         )
-        self.assertEqual(len(api.posted(1)), 1)
         self.assertNotIn("t0ken", out.getvalue())
+        return out.getvalue()
+
+    def test_main_feeds_the_pull_requests_merged_by_the_push_oldest_first(self):
+        api = FakeApi()
+        later = merged_pr(
+            number=7, merge_commit_sha="m7", merged_at="2026-10-31T00:00:00Z"
+        )
+        earlier = merged_pr(number=8, merge_commit_sha="m8")
+        # associated with a pushed commit, but not merged by this push
+        other = merged_pr(number=9, merge_commit_sha="elsewhere")
+        unmerged = merged_pr(number=10, merge_commit_sha="m7", merged_at=None)
+        api.prs = {7: later, 8: earlier}
+        # a branch commit and the merge commit both lead to pull request 7
+        api.commit_prs = {
+            "branch": [later],
+            "m7": [later, other, unmerged],
+            "m8": [earlier],
+        }
+        self.run_main(api, ["branch", "m7", "m8"])
+        self.assertEqual(
+            [body.split("\n")[0] for body in api.posted(1)],
+            [cf.marker(8), cf.marker(7)],
+        )
+
+    def test_main_without_a_merged_pull_request_writes_nothing(self):
+        api = FakeApi()
+        self.assertIn("nothing to add", self.run_main(api, ["direct"]))
+        self.assertEqual([c for c in api.calls if c[0] != "GET"], [])
 
 
 class ApiTest(unittest.TestCase):
