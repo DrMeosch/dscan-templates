@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """CI: append the Changelog lines of a merged pull request to the running "Changelog" issue.
 
-Run by .github/workflows/changelog-feed.yml on a closed pull_request_target event. The event file named by
-GITHUB_EVENT_PATH supplies only the pull request number and the repository's default branch. The pull request itself
-(body, merged state, merge commit, base branch) is read from the API (GET /repos/{repo}/pulls/{number}), so a re-run
+Run by .github/workflows/changelog-feed.yml on a push to the default branch. The event file named by
+GITHUB_EVENT_PATH supplies only the pushed commits and the repository's default branch. The pull requests whose merge
+commit (merge, squash or last rebased commit) was pushed come from the API (GET /repos/{repo}/commits/{sha}/pulls), and
+each one (body, merged state, merge commit, base branch) is read from GET /repos/{repo}/pulls/{number}, so a re-run
 after a body fix sees the fixed body, and its body is parsed with check_changelog.parse_changelog(). A pull request
 that is not merged, was not merged into the default branch, or whose section is "none" (or missing or invalid) adds
 nothing; an invalid or empty section on a merged pull request also logs a ::warning::. Otherwise one comment goes to
@@ -210,6 +211,20 @@ def feed(api, repo, number, default_branch, server_url="https://github.com"):
     return "added pull request #%d to issue #%d" % (number, issue["number"])
 
 
+def merged_numbers(api, repo, shas):
+    """The pull requests whose merge commit is among the pushed commits, oldest merge first.
+
+    One API call per commit. GITHUB_TOKEN allows 1000 an hour; a larger push fails the run visibly."""
+    pushed = set(shas)
+    found = {
+        (pr["merged_at"], pr["number"])
+        for sha in shas
+        for pr in get_all(api, "/repos/%s/commits/%s/pulls" % (repo, sha))
+        if pr.get("merged_at") and pr.get("merge_commit_sha") in pushed
+    }
+    return [number for _, number in sorted(found)]
+
+
 def main(environ=None):
     env = os.environ if environ is None else environ
     with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
@@ -220,15 +235,20 @@ def main(environ=None):
         api_url,
         env.get("GITHUB_GRAPHQL_URL", api_url + "/graphql"),
     )
-    print(
-        feed(
-            api,
-            env["GITHUB_REPOSITORY"],
-            event["pull_request"]["number"],
-            event["repository"]["default_branch"],
-            env.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/"),
+    repo = env["GITHUB_REPOSITORY"]
+    numbers = merged_numbers(api, repo, [c["id"] for c in event["commits"]])
+    if not numbers:
+        print("no merged pull request in this push: nothing to add")
+    for number in numbers:
+        print(
+            feed(
+                api,
+                repo,
+                number,
+                event["repository"]["default_branch"],
+                env.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/"),
+            )
         )
-    )
     return 0
 
 
